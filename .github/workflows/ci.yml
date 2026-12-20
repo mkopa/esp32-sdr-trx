@@ -26,6 +26,8 @@ jobs:
           espdr-tx --selftest
           espdr-rx -h > /dev/null
           espdr-tx -h > /dev/null
+      - name: "Byte ring and classic ESP32 UART link, on the host (no chip toolchain)"
+        run: make -C firmware -f checks.mk host-tests
 
   firmware:
     runs-on: ubuntu-latest
@@ -33,6 +35,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: "Classic ESP32 UART link: syntax against the ESP-IDF headers for that chip"
+        run: |
+          . "$IDF_PATH/export.sh"
+          make -C firmware -f checks.mk esp32-check
       - name: Build the receiver and the transmitter image
         run: |
           . "$IDF_PATH/export.sh"
