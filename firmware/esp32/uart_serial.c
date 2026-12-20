@@ -1,21 +1,26 @@
 /*
  * ESP32 (classic, WROOM-32) link to the host: the control protocol and the
- * sample stream over UART0, the port that the DevKit's own USB-UART bridge
- * (CH340, CP2102 or CH343) connects to the PC. The ESP32-S3's native USB
- * Serial/JTAG port is not on this chip, and this link needs no converter.
+ * sample stream over UART2, on GPIO16 (RX) and GPIO17 (TX), at 5 Mbaud 8N1.
+ * A converter (an STM32 with a USB CDC port, which the PC sees as ttyACM0)
+ * is wired to those two pins and carries the bytes to the PC.
+ *
+ * UART0 (the board's own USB-UART bridge, CH341) stays free for loading the
+ * image and for the boot log; the link does not use it.
  *
  * It provides the four calls that firmware/src/platform.c implements over USB
  * on the S3, with the same meaning: serial_write, serial_try_write,
  * serial_rx_pending, serial_read. All of them run on core 0 only.
  *
- * Bridge speed: 8N1 is 10 bits per byte, so a baud rate of B moves B/10 bytes
- * per second. The stream's cs8 format at 250 ksps needs 500 kB/s, which is
- * 5 Mbaud: the ESP32's maximum (SOC_UART_BITRATE_MAX), beyond what CH340
- * (2 Mbaud) or CP2102 (1 Mbaud) carries. See docs/esp32-wroom32.md.
+ * Rate: 8N1 is 10 bits per byte, so 5 Mbaud moves 500 kB/s. The stream's cs8
+ * format needs 2 bytes per sample, so this carries 250 ksps (the S3's R2=4 rate)
+ * and nothing faster; cs16 is 125 ksps. 5 Mbaud is the ESP32's maximum
+ * (SOC_UART_BITRATE_MAX). The converter must accept that rate.
  *
- * STATUS: NOT TESTED ON HARDWARE. Register names and bit positions come from
- * ESP-IDF v5.5.5 (components/soc/esp32/register/soc/uart_reg.h) and are only
- * syntax-checked (`make -f checks.mk esp32-check`, needs IDF_PATH).
+ * STATUS: NOT TESTED ON HARDWARE. Register names, bit positions and the pin and
+ * clock sequence follow ESP-IDF v5.5.5 (driver/uart, esp_driver_gpio and hal
+ * for the classic chip). They are only syntax-checked: `make -f checks.mk esp32-check`.
+ * The transmit side is polled and needs service() at least every 256 us while
+ * bytes are queued (see docs/esp32-wroom32.md).
  */
 #include <stddef.h>
 #include <stdint.h>
@@ -24,6 +29,11 @@
 
 /* The only hardware access is in the hw_* functions below. The host test
  * (firmware/tools/uart_serial_selftest.c) defines UART_SIM and supplies its own. */
+#define UART_LINK_NO 2
+#define UART_BAUD_DEFAULT 5000000u
+/* The ESP32's APB clock. The UART divider is APB / baud (integer part only). */
+#define APB_CLK_HZ 80000000u
+
 #ifdef UART_SIM
 /* Field positions from ESP-IDF v5.5.5, soc/esp32/register/soc/uart_reg.h. */
 #define UART_BIT_NUM_S 2
@@ -34,31 +44,52 @@
 #define UART_RXFIFO_RST (1u << 17)
 #define UART_TXFIFO_RST (1u << 18)
 #define UART_CLKDIV 0x000FFFFFu
+static void hw_bring_up(void) {}
 #else
+#include "soc/dport_reg.h"
+#include "soc/gpio_reg.h"
+#include "soc/gpio_sig_map.h"
+#include "soc/io_mux_reg.h"
 #include "soc/uart_reg.h"
 
 #define REG(address) (*(volatile uint32_t *)(address))
-#define UART_NO 0
+
+#if UART_LINK_NO != 2
+#error "only UART2 is wired up in this file (its clock bit, reset bit and pins are set below)"
+#endif
+
+/* Clock and reset of the UART block, pins through IO_MUX: the same steps as ESP-IDF's
+ * uart_module_enable() and uart_iomux_pin set-up for UART2's default pins. */
+static void hw_bring_up(void)
+{
+    REG(DPORT_PERIP_CLK_EN_REG) |= DPORT_UART2_CLK_EN;
+    REG(DPORT_PERIP_RST_EN_REG) |= DPORT_UART2_RST;
+    REG(DPORT_PERIP_RST_EN_REG) &= ~DPORT_UART2_RST;
+
+    /* TX on GPIO17: IO_MUX function U2TXD; the UART enables the pad's output. */
+    PIN_FUNC_SELECT(PERIPHS_IO_MUX_GPIO17_U, FUNC_GPIO17_U2TXD);
+    /* RX on GPIO16: the UART's input signal comes from the pad, not the GPIO matrix. */
+    REG(GPIO_FUNC0_IN_SEL_CFG_REG + 4 * U2RXD_IN_IDX) &= ~GPIO_SIG0_IN_SEL_M;
+    PIN_INPUT_ENABLE(PERIPHS_IO_MUX_GPIO16_U);
+    PIN_FUNC_SELECT(PERIPHS_IO_MUX_GPIO16_U, FUNC_GPIO16_U2RXD);
+}
 
 static inline uint32_t hw_tx_count(void)
 {
-    return (REG(UART_STATUS_REG(UART_NO)) & UART_TXFIFO_CNT_M) >> UART_TXFIFO_CNT_S;
+    return (REG(UART_STATUS_REG(UART_LINK_NO)) & UART_TXFIFO_CNT_M) >> UART_TXFIFO_CNT_S;
 }
 static inline uint32_t hw_rx_count(void)
 {
-    return (REG(UART_STATUS_REG(UART_NO)) & UART_RXFIFO_CNT_M) >> UART_RXFIFO_CNT_S;
+    return (REG(UART_STATUS_REG(UART_LINK_NO)) & UART_RXFIFO_CNT_M) >> UART_RXFIFO_CNT_S;
 }
-static inline void hw_put(uint8_t byte) { REG(UART_FIFO_REG(UART_NO)) = byte; }
-static inline uint8_t hw_get(void) { return REG(UART_FIFO_REG(UART_NO)) & 0xFF; }
-static inline void hw_set_divider(uint32_t div) { REG(UART_CLKDIV_REG(UART_NO)) = div & UART_CLKDIV; }
-static inline uint32_t hw_conf(void) { return REG(UART_CONF0_REG(UART_NO)); }
-static inline void hw_set_conf(uint32_t value) { REG(UART_CONF0_REG(UART_NO)) = value; }
+static inline void hw_put(uint8_t byte) { REG(UART_FIFO_REG(UART_LINK_NO)) = byte; }
+static inline uint8_t hw_get(void) { return REG(UART_FIFO_REG(UART_LINK_NO)) & 0xFF; }
+static inline void hw_set_divider(uint32_t div) { REG(UART_CLKDIV_REG(UART_LINK_NO)) = div & UART_CLKDIV; }
+static inline uint32_t hw_conf(void) { return REG(UART_CONF0_REG(UART_LINK_NO)); }
+static inline void hw_set_conf(uint32_t value) { REG(UART_CONF0_REG(UART_LINK_NO)) = value; }
 #endif
 
 #define UART_HW_FIFO_BYTES 128u
-/* The ESP32's APB clock. UART0's divider is APB / baud (integer part only). */
-#define APB_CLK_HZ 80000000u
-#define UART_BAUD_DEFAULT 2000000u /* what CH340 carries; CH343 can take more */
 
 /* serial_write() gives up after this many passes without any progress (about 50 ms at 240 MHz). */
 #define WRITE_SPIN_LIMIT 2000000u
@@ -70,8 +101,8 @@ static uint8_t tx_mem[TX_BYTES];
 static uint8_t rx_mem[RX_BYTES];
 static byte_ring tx, rx;
 
-/* Moves bytes between the rings and the hardware FIFOs. Polled: at 2 Mbaud the
- * 128-byte TX FIFO lasts 640 us, so this must run at least that often while
+/* Moves bytes between the rings and the hardware FIFOs. Polled: at 5 Mbaud the
+ * 128-byte TX FIFO lasts 256 us, so this must run at least that often while
  * bytes are queued. stream_pump() and serial_rx_pending() call it. */
 static void service(void)
 {
@@ -85,7 +116,7 @@ static void service(void)
     }
 }
 
-/* Sets 8N1 at `baud` and empties both FIFOs. Call once, before the first serial_* call. */
+/* Brings UART2 up at `baud` (0: the default, 5 Mbaud) with 8N1 and empty FIFOs. Call once, before the first serial_* call. */
 void uart_serial_init(uint32_t baud)
 {
     ring_init(&tx, tx_mem, TX_BYTES);
@@ -93,6 +124,7 @@ void uart_serial_init(uint32_t baud)
     if (!baud)
         baud = UART_BAUD_DEFAULT;
 
+    hw_bring_up();
     hw_set_divider(APB_CLK_HZ / baud);
 
     uint32_t conf = hw_conf();

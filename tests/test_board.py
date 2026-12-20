@@ -50,3 +50,12 @@ def test_several_bridges_need_a_choice(monkeypatch):
     monkeypatch.setattr(board, "bridge_ports", lambda: ["/dev/ttyUSB0", "/dev/ttyUSB1"])
     with pytest.raises(board.BoardError, match="--bridge-port"):
         board.find_bridge()
+
+
+def test_the_ch341_serial_mode_is_a_bridge(monkeypatch):
+    # A WROOM-32 DevKit's on-board USB-UART bridge is a CH341 in serial mode (1a86:5523): loading goes through it.
+    class P:
+        def __init__(self, device, vid, pid):
+            self.device, self.vid, self.pid = device, vid, pid
+    monkeypatch.setattr(board, "_ports", lambda: [P("/dev/ttyUSB0", 0x1A86, 0x5523), P("/dev/ttyACM0", 0x0483, 0x5740)])
+    assert board.bridge_ports() == ["/dev/ttyUSB0"]

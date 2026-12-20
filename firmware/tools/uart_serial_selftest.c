@@ -1,7 +1,8 @@
 /*
  * Host test for esp32/uart_serial.c. The UART is modelled here: a 128-byte TX
  * FIFO that the "wire" drains, a 128-byte RX FIFO that the test fills, the
- * divider and the configuration register. Checks: the 8N1 setting at 2 Mbaud,
+ * divider and the configuration register. Checks: the 8N1 setting and the divider
+ * at 5 Mbaud (default) and 2 Mbaud,
  * ordering and content in both directions, the refusal of serial_try_write when
  * the ring is full, serial_write giving up instead of hanging, and a random
  * two-way exchange against a model.
@@ -100,13 +101,15 @@ static void test_init(void)
 {
     reset_model();
     sim_rst_seen = 0;
-    uart_serial_init(2000000);
-    CHECK(sim_div == 40, "divider %u, expected 40 (80 MHz / 2 Mbaud)", sim_div);
+    uart_serial_init(0);
+    CHECK(sim_div == 16, "default divider %u, expected 16 (80 MHz / 5 Mbaud)", sim_div);
     CHECK(((sim_conf >> 2) & 3) == 3, "data bits field %u, expected 3 (8 bits)", (sim_conf >> 2) & 3);
     CHECK(((sim_conf >> 4) & 3) == 1, "stop bits field %u, expected 1", (sim_conf >> 4) & 3);
     CHECK(!(sim_conf & (1u << 1)), "parity enabled");
     CHECK(!(sim_conf & ((1u << 17) | (1u << 18))), "FIFO reset bits left set");
-    CHECK(sim_rst_seen == 1, "FIFO reset written %u times, expected once", sim_rst_seen);
+    CHECK(sim_rst_seen == 1, "FIFO reset written %u times by one init, expected once", sim_rst_seen);
+    uart_serial_init(2000000);
+    CHECK(sim_div == 40, "2 Mbaud divider %u, expected 40", sim_div);
     uart_serial_init(1000000);
     CHECK(sim_div == 80, "1 Mbaud divider %u, expected 80", sim_div);
 }
