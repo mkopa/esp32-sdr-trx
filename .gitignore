@@ -10,3 +10,5 @@ __pycache__/
 *.cf32
 *.cs8
 src/espdr/images/
+# STM32H503 vendor sources, fetched by firmware/stm32h503/fetch-deps.sh
+firmware/stm32h503/deps/
